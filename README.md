@@ -1,58 +1,80 @@
 # CalTrack 🍽️
 
-A lightweight, self-hosted calorie & macro tracker with a clean mobile-friendly UI.
+A tiny self-hosted calorie and macro tracker built for **mobile-first daily use**. CalTrack is intentionally simple: a Python + SQLite API, a vanilla HTML/CSS/JS frontend, and an iOS-inspired liquid-glass interface.
 
-![Python](https://img.shields.io/badge/Python-3.9+-blue) ![SQLite](https://img.shields.io/badge/SQLite-3-green) ![License](https://img.shields.io/badge/License-MIT-yellow)
+![Python](https://img.shields.io/badge/Python-3.11+-blue) ![SQLite](https://img.shields.io/badge/SQLite-3-green) ![Frontend](https://img.shields.io/badge/Frontend-Vanilla_JS-orange) ![License](https://img.shields.io/badge/License-MIT-yellow)
 
 ## Screenshots
 
 <p align="center">
-  <img src="screenshots/dashboard.png" width="260" alt="Dashboard">
-  <img src="screenshots/history.png" width="260" alt="History">
-  <img src="screenshots/settings.png" width="260" alt="Settings">
+  <img src="screenshots/dashboard.png" width="260" alt="CalTrack dashboard">
+  <img src="screenshots/history.png" width="260" alt="CalTrack history">
+  <img src="screenshots/settings.png" width="260" alt="CalTrack settings">
 </p>
 
-## Features
+## Highlights
 
-- **Daily tracking** — Log meals (breakfast, lunch, dinner, snacks) with calories & macros
-- **Macro targets** — Configurable protein/carb/fat split with TDEE calculation
-- **History view** — Browse past days, see trends, track streaks
-- **Settings** — Weight, height, age, activity level, deficit goal
-- **Dark mode** — Easy on the eyes
-- **Mobile-first** — Responsive design, works great on phones
-- **Zero dependencies frontend** — Pure vanilla JS, no frameworks
+- **Mobile-first liquid glass UX** — translucent cards, soft ambient background, bottom-sheet modals, iPhone-safe spacing.
+- **Today dashboard** — calorie ring, macro progress, meal cards, quick add buttons.
+- **Dish library** — save reusable dishes and add them to a meal in one tap.
+- **Contribution-style history** — calendar grid with green days under target and red days above target.
+- **Local-first backend** — single Python server + SQLite DB.
+- **No frontend build step** — just HTML/CSS/JS.
+- **Private data by default** — `calories.db` is ignored by Git.
 
-## Quick Start
+## Quick start
 
 ```bash
-# Clone
 git clone https://github.com/Youplala/caltrack.git
 cd caltrack
-
-# Run
 python3 server.py
 ```
 
-Open `http://localhost:8888/index.html` in your browser.
+Open:
+
+```text
+http://localhost:8888/index.html
+```
+
+The SQLite database is created automatically as `calories.db` on first run.
 
 ## API
 
-The Python server exposes a simple REST API:
+- `GET /api/profile` — profile and macro target
+- `POST /api/profile` — update profile
+- `GET /api/day?date=YYYY-MM-DD` — meals and totals for one day
+- `GET /api/today` — alias for the current day
+- `GET /api/history?days=120` — daily totals for the contribution calendar
+- `GET /api/dishes` — reusable dishes
+- `POST /api/meal` — add a meal with food items
+- `POST /api/dish` — create reusable dish
+- `POST /api/dish/use` — add a dish to today’s meal
+- `DELETE /api/meal/item?id=123` — delete one food item
+- `DELETE /api/meal?id=123` — delete a whole meal
 
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| `GET` | `/calories/index.html` | Serves the web app |
-| `GET` | `/api/profile` | Get user profile/settings |
-| `PUT` | `/api/profile` | Update profile |
-| `GET` | `/api/meals?date=YYYY-MM-DD` | Get meals for a date |
-| `POST` | `/api/meals` | Add a meal |
-| `DELETE` | `/api/meals/:id` | Delete a meal |
+## Project layout
 
-## Stack
+```text
+.
+├── index.html          # Mobile shell
+├── css/app.css         # Liquid-glass design system
+├── js/app.js           # Vanilla frontend logic
+├── server.py           # Python HTTP API + static server
+├── scripts/backup.sh   # Local SQLite backup helper
+└── screenshots/        # README screenshots
+```
 
-- **Backend**: Python 3 + SQLite (single file, no dependencies)
-- **Frontend**: Vanilla HTML/CSS/JS with localStorage for settings
-- **Database**: SQLite (`calories.db`, auto-created)
+## Backup
+
+```bash
+./scripts/backup.sh
+```
+
+Backups are written outside the repo by default to `/home/elie/backups/caltrack/`.
+
+## Notes
+
+This repository contains the app code only. Do not commit personal runtime data (`calories.db`, backups, recovery archives).
 
 ## License
 

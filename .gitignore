@@ -1,4 +1,10 @@
+# Runtime/private data
 calories.db
+*.db
+*.sqlite
+*.sqlite3
+_recovery/
+backups/
 __pycache__/
 *.pyc
-photos/
+.DS_Store
