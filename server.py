@@ -1,434 +1,171 @@
 #!/usr/bin/env python3
-"""Calories tracker API server — bridges SQLite DB to the web app."""
-import json
-import sqlite3
-import os
-from http.server import HTTPServer, SimpleHTTPRequestHandler
+"""CalTrack API server — SQLite + static mobile web app."""
+import json, os, sqlite3
+from datetime import datetime, timedelta, timezone
+from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
-DB_PATH = os.path.join(os.path.dirname(__file__), "calories.db")
+ROOT = os.path.dirname(__file__)
+DB_PATH = os.path.join(ROOT, 'calories.db')
+PARIS = timezone(timedelta(hours=2))  # CEST; explicit date is usually provided by clients/Hermes.
+
+def today():
+    return datetime.now(PARIS).strftime('%Y-%m-%d')
 
 def get_db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute('PRAGMA foreign_keys=ON')
     return conn
 
-def json_response(handler, data, status=200):
-    body = json.dumps(data, ensure_ascii=False).encode("utf-8")
-    handler.send_response(status)
-    handler.send_header("Content-Type", "application/json; charset=utf-8")
-    handler.send_header("Access-Control-Allow-Origin", "*")
-    handler.send_header("Content-Length", len(body))
-    handler.end_headers()
-    handler.wfile.write(body)
+def init_db():
+    os.makedirs(ROOT, exist_ok=True)
+    db = get_db()
+    db.executescript('''
+CREATE TABLE IF NOT EXISTS profile (
+  id INTEGER PRIMARY KEY CHECK(id=1), weight_kg REAL DEFAULT 81, height_cm INTEGER DEFAULT 173, age INTEGER DEFAULT 25,
+  activity TEXT DEFAULT 'light', activity_multiplier REAL DEFAULT 1.375, bmr INTEGER DEFAULT 1766, tdee INTEGER DEFAULT 2428,
+  deficit INTEGER DEFAULT 500, target_kcal INTEGER DEFAULT 1950, protein_ratio REAL DEFAULT 0.30, carbs_ratio REAL DEFAULT 0.40,
+  fat_ratio REAL DEFAULT 0.30, goal TEXT DEFAULT '77kg fin mai; vegetarian', updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS meals (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT NOT NULL,
+  meal_type TEXT NOT NULL CHECK (meal_type IN ('petit_dej','dejeuner','snack','diner')),
+  note TEXT, created_at TEXT DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_meals_date ON meals(date);
+CREATE TABLE IF NOT EXISTS food_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, meal_id INTEGER NOT NULL REFERENCES meals(id) ON DELETE CASCADE,
+  name TEXT NOT NULL, kcal INTEGER NOT NULL, protein REAL DEFAULT 0, carbs REAL DEFAULT 0, fat REAL DEFAULT 0,
+  quantity TEXT, created_at TEXT DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_food_items_meal ON food_items(meal_id);
+CREATE TABLE IF NOT EXISTS weight_log (date TEXT PRIMARY KEY, weight_kg REAL NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS steps_log (date TEXT PRIMARY KEY, steps INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS dishes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, description TEXT, kcal INTEGER DEFAULT 0, protein REAL DEFAULT 0,
+  carbs REAL DEFAULT 0, fat REAL DEFAULT 0, default_quantity TEXT DEFAULT '1 portion', photo TEXT, times_used INTEGER DEFAULT 0,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE VIEW IF NOT EXISTS daily_totals AS
+SELECT m.date, SUM(f.kcal) AS total_kcal, SUM(f.protein) AS total_protein, SUM(f.carbs) AS total_carbs,
+       SUM(f.fat) AS total_fat, COUNT(DISTINCT m.id) AS meal_count
+FROM meals m JOIN food_items f ON f.meal_id=m.id GROUP BY m.date;
+CREATE VIEW IF NOT EXISTS meal_totals AS
+SELECT m.id, m.date, m.meal_type, COUNT(f.id) AS items, SUM(f.kcal) AS kcal
+FROM meals m LEFT JOIN food_items f ON f.meal_id=m.id GROUP BY m.id;
+''')
+    db.execute("INSERT OR IGNORE INTO profile (id) VALUES (1)")
+    db.commit(); db.close()
+
+def send_json(h, data, status=200):
+    body = json.dumps(data, ensure_ascii=False).encode('utf-8')
+    h.send_response(status)
+    h.send_header('Content-Type','application/json; charset=utf-8')
+    h.send_header('Access-Control-Allow-Origin','*')
+    h.send_header('Cache-Control','no-store, no-cache, must-revalidate')
+    h.send_header('Content-Length', str(len(body)))
+    h.end_headers(); h.wfile.write(body)
 
 class Handler(SimpleHTTPRequestHandler):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, directory=os.path.dirname(__file__), **kwargs)
-
-    def _read_body(self):
-        length = int(self.headers.get("Content-Length", 0))
-        return json.loads(self.rfile.read(length)) if length else {}
-
+    def __init__(self,*args,**kwargs): super().__init__(*args, directory=ROOT, **kwargs)
+    def log_message(self, fmt, *args): pass
+    def _body(self):
+        n=int(self.headers.get('Content-Length',0));
+        return json.loads(self.rfile.read(n) or b'{}') if n else {}
     def do_OPTIONS(self):
-        self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.end_headers()
-
-    def do_POST(self):
-        parsed = urlparse(self.path)
-        path = parsed.path
-        body = self._read_body()
-
-        if path == "/api/meal":
-            self.handle_add_meal(body)
-        elif path == "/api/meal/item":
-            self.handle_add_item(body)
-        elif path == "/api/weight":
-            self.handle_add_weight(body)
-        elif path == "/api/profile":
-            self.handle_update_profile(body)
-        elif path == "/api/steps":
-            self.handle_add_steps(body)
-        elif path == "/api/health":
-            self.handle_health(body)
-        elif path == "/api/dish":
-            self.handle_add_dish(body)
-        elif path == "/api/dish/photo":
-            self.handle_upload_dish_photo()
-        elif path == "/api/meal/from-dish":
-            self.handle_meal_from_dish(body)
-        else:
-            json_response(self, {"error": "not found"}, 404)
-
-    def do_DELETE(self):
-        parsed = urlparse(self.path)
-        path = parsed.path
-        qs = parse_qs(parsed.query)
-
-        if path == "/api/meal":
-            meal_id = int(qs.get("id", [0])[0])
-            self.handle_delete_meal(meal_id)
-        elif path == "/api/meal/item":
-            item_id = int(qs.get("id", [0])[0])
-            self.handle_delete_item(item_id)
-        elif path == "/api/dish":
-            dish_id = int(qs.get("id", [0])[0])
-            self.handle_delete_dish(dish_id)
-        else:
-            json_response(self, {"error": "not found"}, 404)
-
-    def handle_add_meal(self, body):
-        """POST /api/meal {date?, meal_type, note?, items: [{name, kcal, protein, carbs, fat, quantity?}]}"""
-        from datetime import datetime, timezone, timedelta
-        paris = timezone(timedelta(hours=1))
-        date = body.get("date", datetime.now(paris).strftime("%Y-%m-%d"))
-        meal_type = body.get("meal_type", "snack")
-        note = body.get("note")
-        items = body.get("items", [])
-
-        db = get_db()
-        cur = db.execute("INSERT INTO meals (date, meal_type, note) VALUES (?, ?, ?)",
-                         (date, meal_type, note))
-        meal_id = cur.lastrowid
-        for it in items:
-            db.execute("""INSERT INTO food_items (meal_id, name, kcal, protein, carbs, fat, quantity)
-                          VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                       (meal_id, it["name"], it.get("kcal", 0), it.get("protein", 0),
-                        it.get("carbs", 0), it.get("fat", 0), it.get("quantity", "1")))
-        self._update_daily_totals(db, date)
-        db.commit()
-        db.close()
-        json_response(self, {"ok": True, "meal_id": meal_id}, 201)
-
-    def handle_add_item(self, body):
-        """POST /api/meal/item {meal_id, name, kcal, protein, carbs, fat, quantity?}"""
-        db = get_db()
-        meal = db.execute("SELECT date FROM meals WHERE id=?", (body["meal_id"],)).fetchone()
-        if not meal:
-            db.close()
-            return json_response(self, {"error": "meal not found"}, 404)
-        db.execute("""INSERT INTO food_items (meal_id, name, kcal, protein, carbs, fat, quantity)
-                      VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                   (body["meal_id"], body["name"], body.get("kcal", 0), body.get("protein", 0),
-                    body.get("carbs", 0), body.get("fat", 0), body.get("quantity", "1")))
-        self._update_daily_totals(db, meal["date"])
-        db.commit()
-        db.close()
-        json_response(self, {"ok": True}, 201)
-
-    def handle_delete_meal(self, meal_id):
-        db = get_db()
-        meal = db.execute("SELECT date FROM meals WHERE id=?", (meal_id,)).fetchone()
-        if not meal:
-            db.close()
-            return json_response(self, {"error": "not found"}, 404)
-        db.execute("DELETE FROM food_items WHERE meal_id=?", (meal_id,))
-        db.execute("DELETE FROM meals WHERE id=?", (meal_id,))
-        self._update_daily_totals(db, meal["date"])
-        db.commit()
-        db.close()
-        json_response(self, {"ok": True})
-
-    def handle_delete_item(self, item_id):
-        db = get_db()
-        row = db.execute("SELECT m.date FROM food_items f JOIN meals m ON m.id=f.meal_id WHERE f.id=?", (item_id,)).fetchone()
-        if not row:
-            db.close()
-            return json_response(self, {"error": "not found"}, 404)
-        db.execute("DELETE FROM food_items WHERE id=?", (item_id,))
-        self._update_daily_totals(db, row["date"])
-        db.commit()
-        db.close()
-        json_response(self, {"ok": True})
-
-    def handle_add_weight(self, body):
-        """POST /api/weight {date?, weight_kg}"""
-        from datetime import datetime, timezone, timedelta
-        paris = timezone(timedelta(hours=1))
-        date = body.get("date", datetime.now(paris).strftime("%Y-%m-%d"))
-        db = get_db()
-        db.execute("INSERT OR REPLACE INTO weight_log (date, weight_kg) VALUES (?, ?)",
-                   (date, body["weight_kg"]))
-        db.commit()
-        db.close()
-        json_response(self, {"ok": True}, 201)
-
-    def handle_update_profile(self, body):
-        """POST /api/profile {target_kcal?, protein_ratio?, carbs_ratio?, fat_ratio?, weight_kg?, ...}"""
-        db = get_db()
-        allowed = ["weight_kg", "height_cm", "age", "activity", "activity_multiplier",
-                    "bmr", "tdee", "deficit", "target_kcal", "protein_ratio", "carbs_ratio",
-                    "fat_ratio", "goal"]
-        sets = []
-        vals = []
-        for k in allowed:
-            if k in body:
-                sets.append(f"{k}=?")
-                vals.append(body[k])
-        if sets:
-            vals.append(1)
-            db.execute(f"UPDATE profile SET {', '.join(sets)}, updated_at=CURRENT_TIMESTAMP WHERE id=?", vals)
-            db.commit()
-        row = db.execute("SELECT * FROM profile WHERE id=1").fetchone()
-        db.close()
-        json_response(self, dict(row))
-
-    def handle_add_steps(self, body):
-        """POST /api/steps {date?, steps}"""
-        from datetime import datetime, timezone, timedelta
-        paris = timezone(timedelta(hours=1))
-        date = body.get("date", datetime.now(paris).strftime("%Y-%m-%d"))
-        db = get_db()
-        db.execute("INSERT OR REPLACE INTO steps_log (date, steps) VALUES (?, ?)",
-                   (date, body["steps"]))
-        db.commit()
-        db.close()
-        json_response(self, {"ok": True}, 201)
-
-    def handle_health(self, body):
-        """POST /api/health {date?, steps?, weight_kg?} — combo endpoint for iOS Shortcuts"""
-        from datetime import datetime, timezone, timedelta
-        paris = timezone(timedelta(hours=1))
-        date = body.get("date", datetime.now(paris).strftime("%Y-%m-%d"))
-        db = get_db()
-        logged = {}
-        if "steps" in body:
-            db.execute("INSERT OR REPLACE INTO steps_log (date, steps) VALUES (?, ?)",
-                       (date, body["steps"]))
-            logged["steps"] = body["steps"]
-        if "weight_kg" in body:
-            db.execute("INSERT OR REPLACE INTO weight_log (date, weight_kg) VALUES (?, ?)",
-                       (date, body["weight_kg"]))
-            logged["weight_kg"] = body["weight_kg"]
-        db.commit()
-        db.close()
-        json_response(self, {"ok": True, "date": date, "logged": logged}, 201)
-
-    def handle_add_dish(self, body):
-        """POST /api/dish {name, description?, kcal, protein, carbs, fat, default_quantity?, photo?}"""
-        db = get_db()
-        cur = db.execute("""INSERT INTO dishes (name, description, kcal, protein, carbs, fat, default_quantity, photo)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                         (body["name"], body.get("description"), body.get("kcal", 0),
-                          body.get("protein", 0), body.get("carbs", 0), body.get("fat", 0),
-                          body.get("default_quantity", "1 portion"), body.get("photo")))
-        db.commit()
-        dish_id = cur.lastrowid
-        db.close()
-        json_response(self, {"ok": True, "dish_id": dish_id}, 201)
-
-    def handle_upload_dish_photo(self):
-        """POST /api/dish/photo — multipart upload, returns filename"""
-        import cgi
-        import uuid
-        photos_dir = os.path.join(os.path.dirname(__file__), "photos")
-        os.makedirs(photos_dir, exist_ok=True)
-        content_type = self.headers.get("Content-Type", "")
-        if "multipart" in content_type:
-            form = cgi.FieldStorage(fp=self.rfile, headers=self.headers,
-                                     environ={"REQUEST_METHOD": "POST", "CONTENT_TYPE": content_type})
-            file_item = form["file"]
-            ext = os.path.splitext(file_item.filename)[1] if file_item.filename else ".jpg"
-            fname = f"{uuid.uuid4().hex}{ext}"
-            with open(os.path.join(photos_dir, fname), "wb") as f:
-                f.write(file_item.file.read())
-        else:
-            length = int(self.headers.get("Content-Length", 0))
-            data = self.rfile.read(length)
-            ext = ".jpg"
-            ct = self.headers.get("Content-Type", "")
-            if "png" in ct: ext = ".png"
-            elif "webp" in ct: ext = ".webp"
-            fname = f"{uuid.uuid4().hex}{ext}"
-            with open(os.path.join(photos_dir, fname), "wb") as f:
-                f.write(data)
-        json_response(self, {"ok": True, "photo": fname}, 201)
-
-    def handle_serve_photo(self, path):
-        """GET /api/dish/photo/<filename>"""
-        fname = path.split("/")[-1]
-        photos_dir = os.path.join(os.path.dirname(__file__), "photos")
-        fpath = os.path.join(photos_dir, fname)
-        if not os.path.exists(fpath):
-            return json_response(self, {"error": "not found"}, 404)
-        ext = os.path.splitext(fname)[1].lower()
-        ct = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}.get(ext, "image/jpeg")
-        with open(fpath, "rb") as f:
-            data = f.read()
-        self.send_response(200)
-        self.send_header("Content-Type", ct)
-        self.send_header("Content-Length", len(data))
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Cache-Control", "public, max-age=86400")
-        self.end_headers()
-        self.wfile.write(data)
-
-    def handle_list_dishes(self):
-        """GET /api/dishes"""
-        db = get_db()
-        rows = db.execute("SELECT * FROM dishes ORDER BY times_used DESC, name").fetchall()
-        db.close()
-        json_response(self, [dict(r) for r in rows])
-
-    def handle_get_dish(self, dish_id):
-        """GET /api/dish?id=X"""
-        db = get_db()
-        row = db.execute("SELECT * FROM dishes WHERE id=?", (dish_id,)).fetchone()
-        db.close()
-        if row:
-            json_response(self, dict(row))
-        else:
-            json_response(self, {"error": "not found"}, 404)
-
-    def handle_delete_dish(self, dish_id):
-        """DELETE /api/dish?id=X"""
-        db = get_db()
-        db.execute("DELETE FROM dishes WHERE id=?", (dish_id,))
-        db.commit()
-        db.close()
-        json_response(self, {"ok": True})
-
-    def handle_meal_from_dish(self, body):
-        """POST /api/meal/from-dish {dish_id, date?, meal_type, multiplier?}"""
-        from datetime import datetime, timezone, timedelta
-        paris = timezone(timedelta(hours=1))
-        date = body.get("date", datetime.now(paris).strftime("%Y-%m-%d"))
-        meal_type = body.get("meal_type", "snack")
-        mult = body.get("multiplier", 1.0)
-
-        db = get_db()
-        dish = db.execute("SELECT * FROM dishes WHERE id=?", (body["dish_id"],)).fetchone()
-        if not dish:
-            db.close()
-            return json_response(self, {"error": "dish not found"}, 404)
-
-        cur = db.execute("INSERT INTO meals (date, meal_type, note) VALUES (?, ?, ?)",
-                         (date, meal_type, f"🍽 {dish['name']}"))
-        meal_id = cur.lastrowid
-        db.execute("""INSERT INTO food_items (meal_id, name, kcal, protein, carbs, fat, quantity)
-                      VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                   (meal_id, dish["name"], int(dish["kcal"] * mult),
-                    round(dish["protein"] * mult, 1), round(dish["carbs"] * mult, 1),
-                    round(dish["fat"] * mult, 1), dish["default_quantity"]))
-        db.execute("UPDATE dishes SET times_used = times_used + 1, updated_at = datetime('now') WHERE id=?",
-                   (body["dish_id"],))
-        db.commit()
-        db.close()
-        json_response(self, {"ok": True, "meal_id": meal_id}, 201)
-
-    def _update_daily_totals(self, db, date):
-        pass  # daily_totals is a VIEW, auto-computed
-
+        self.send_response(204); self.send_header('Access-Control-Allow-Origin','*'); self.send_header('Access-Control-Allow-Methods','GET, POST, DELETE, OPTIONS'); self.send_header('Access-Control-Allow-Headers','Content-Type'); self.end_headers()
     def do_GET(self):
-        parsed = urlparse(self.path)
-        path = parsed.path
-        qs = parse_qs(parsed.query)
+        p=urlparse(self.path); path=p.path; qs=parse_qs(p.query)
+        try:
+            if path in ('/api/today','/api/day'): return self.day(qs.get('date',[None])[0])
+            if path=='/api/profile': return self.profile()
+            if path=='/api/history': return self.history(int(qs.get('days',['30'])[0]))
+            if path=='/api/steps': return self.steps(int(qs.get('days',['14'])[0]))
+            if path=='/api/dishes': return self.dishes()
+            if path=='/': self.path='/index.html'
+            return super().do_GET()
+        except Exception as e: send_json(self, {'error': str(e)}, 500)
+    def do_POST(self):
+        p=urlparse(self.path); body=self._body()
+        try:
+            if p.path=='/api/meal': return self.add_meal(body)
+            if p.path=='/api/dish': return self.add_dish(body)
+            if p.path=='/api/dish/use': return self.use_dish(body)
+            if p.path=='/api/profile': return self.update_profile(body)
+            if p.path=='/api/steps': return self.add_steps(body)
+            if p.path=='/api/weight': return self.add_weight(body)
+            send_json(self, {'error':'not found'}, 404)
+        except Exception as e: send_json(self, {'error': str(e)}, 500)
+    def do_DELETE(self):
+        p=urlparse(self.path); qs=parse_qs(p.query)
+        try:
+            if p.path=='/api/meal/item':
+                db=get_db(); db.execute('DELETE FROM food_items WHERE id=?',(int(qs.get('id',[0])[0]),)); db.commit(); db.close(); return send_json(self, {'ok':True})
+            if p.path=='/api/meal':
+                db=get_db(); db.execute('DELETE FROM meals WHERE id=?',(int(qs.get('id',[0])[0]),)); db.commit(); db.close(); return send_json(self, {'ok':True})
+            send_json(self, {'error':'not found'}, 404)
+        except Exception as e: send_json(self, {'error': str(e)}, 500)
+    def profile(self):
+        db=get_db(); row=db.execute('SELECT * FROM profile WHERE id=1').fetchone(); db.close(); send_json(self, dict(row) if row else {})
+    def update_profile(self, b):
+        allowed=['weight_kg','height_cm','age','activity','activity_multiplier','bmr','tdee','deficit','target_kcal','protein_ratio','carbs_ratio','fat_ratio','goal']
+        sets=[]; vals=[]
+        for k in allowed:
+            if k in b: sets.append(f'{k}=?'); vals.append(b[k])
+        db=get_db()
+        if sets: vals.append(1); db.execute(f"UPDATE profile SET {', '.join(sets)}, updated_at=CURRENT_TIMESTAMP WHERE id=?", vals); db.commit()
+        row=db.execute('SELECT * FROM profile WHERE id=1').fetchone(); db.close(); send_json(self, dict(row))
+    def day(self, date=None):
+        date = date or today(); db=get_db()
+        prof=db.execute('SELECT target_kcal, protein_ratio, carbs_ratio, fat_ratio FROM profile WHERE id=1').fetchone()
+        meals=db.execute('SELECT id, meal_type, note, created_at FROM meals WHERE date=? ORDER BY id',(date,)).fetchall()
+        result={'date':date,'target':dict(prof) if prof else {'target_kcal':1950},'meals':[],'totals':{'kcal':0,'protein':0,'carbs':0,'fat':0}}
+        for m in meals:
+            items=[dict(r) for r in db.execute('SELECT id, name, kcal, protein, carbs, fat, quantity FROM food_items WHERE meal_id=? ORDER BY id',(m['id'],)).fetchall()]
+            totals={'kcal':sum(i['kcal'] for i in items),'protein':sum(i['protein'] or 0 for i in items),'carbs':sum(i['carbs'] or 0 for i in items),'fat':sum(i['fat'] or 0 for i in items)}
+            result['meals'].append({'id':m['id'],'type':m['meal_type'],'note':m['note'],'items':items,'totals':totals})
+            for k,v in totals.items(): result['totals'][k]+=v
+        result['remaining']=result['target']['target_kcal']-result['totals']['kcal']; db.close(); send_json(self,result)
+    def history(self, days=30):
+        db=get_db(); rows=[dict(r) for r in db.execute('SELECT * FROM daily_totals ORDER BY date DESC LIMIT ?',(days,)).fetchall()]; prof=db.execute('SELECT target_kcal FROM profile WHERE id=1').fetchone(); db.close(); send_json(self, {'target': prof['target_kcal'] if prof else 1950, 'days': rows})
+    def steps(self, days=14):
+        db=get_db(); rows=[dict(r) for r in db.execute('SELECT date, steps FROM steps_log ORDER BY date DESC LIMIT ?',(days,)).fetchall()]; db.close(); send_json(self, rows)
+    def dishes(self):
+        db=get_db(); rows=[dict(r) for r in db.execute('SELECT * FROM dishes ORDER BY times_used DESC, name').fetchall()]; db.close(); send_json(self, rows)
+    def add_meal(self,b):
+        date=b.get('date') or today(); mt=b.get('meal_type','snack'); items=b.get('items',[]); db=get_db()
+        cur=db.execute('INSERT INTO meals (date, meal_type, note) VALUES (?,?,?)',(date,mt,b.get('note'))); mid=cur.lastrowid
+        for it in items:
+            db.execute('INSERT INTO food_items (meal_id,name,kcal,protein,carbs,fat,quantity) VALUES (?,?,?,?,?,?,?)',(mid,it.get('name','Aliment'),int(it.get('kcal',0)),it.get('protein',0),it.get('carbs',0),it.get('fat',0),it.get('quantity','')))
+        db.commit(); db.close(); send_json(self, {'ok':True,'meal_id':mid}, 201)
+    def add_dish(self,b):
+        name=(b.get('name') or '').strip()
+        if not name: return send_json(self, {'error':'name required'}, 400)
+        db=get_db()
+        cur=db.execute('''INSERT INTO dishes (name, description, kcal, protein, carbs, fat, default_quantity, photo, times_used)
+                          VALUES (?,?,?,?,?,?,?,?,0)''', (
+            name, b.get('description',''), int(b.get('kcal') or 0), float(b.get('protein') or 0),
+            float(b.get('carbs') or 0), float(b.get('fat') or 0), b.get('default_quantity') or '1 portion', b.get('photo')
+        ))
+        db.commit(); row=db.execute('SELECT * FROM dishes WHERE id=?',(cur.lastrowid,)).fetchone(); db.close(); send_json(self, dict(row), 201)
+    def use_dish(self,b):
+        dish_id=int(b.get('dish_id') or 0); date=b.get('date') or today(); mt=b.get('meal_type','snack')
+        db=get_db(); dish=db.execute('SELECT * FROM dishes WHERE id=?',(dish_id,)).fetchone()
+        if not dish:
+            db.close(); return send_json(self, {'error':'dish not found'}, 404)
+        cur=db.execute('INSERT INTO meals (date, meal_type, note) VALUES (?,?,?)',(date,mt,'Plat ajouté depuis la bibliothèque'))
+        mid=cur.lastrowid
+        db.execute('''INSERT INTO food_items (meal_id,name,kcal,protein,carbs,fat,quantity)
+                      VALUES (?,?,?,?,?,?,?)''', (mid,dish['name'],dish['kcal'],dish['protein'],dish['carbs'],dish['fat'],dish['default_quantity']))
+        db.execute('UPDATE dishes SET times_used=COALESCE(times_used,0)+1, updated_at=CURRENT_TIMESTAMP WHERE id=?',(dish_id,))
+        db.commit(); db.close(); send_json(self, {'ok':True,'meal_id':mid,'dish_id':dish_id}, 201)
+    def add_steps(self,b):
+        db=get_db(); db.execute('INSERT OR REPLACE INTO steps_log (date, steps) VALUES (?,?)',(b.get('date') or today(), int(b['steps']))); db.commit(); db.close(); send_json(self, {'ok':True}, 201)
+    def add_weight(self,b):
+        db=get_db(); db.execute('INSERT OR REPLACE INTO weight_log (date, weight_kg) VALUES (?,?)',(b.get('date') or today(), float(b['weight_kg']))); db.commit(); db.close(); send_json(self, {'ok':True}, 201)
 
-        if path == "/api/profile":
-            self.handle_profile()
-        elif path == "/api/today" or path == "/api/day":
-            date = qs.get("date", [None])[0]
-            self.handle_day(date)
-        elif path == "/api/history":
-            days = int(qs.get("days", ["30"])[0])
-            self.handle_history(days)
-        elif path == "/api/weight":
-            self.handle_weight_history()
-        elif path == "/api/dishes":
-            self.handle_list_dishes()
-        elif path == "/api/dish":
-            dish_id = int(qs.get("id", [0])[0])
-            self.handle_get_dish(dish_id)
-        elif path.startswith("/api/dish/photo/"):
-            self.handle_serve_photo(path)
-        elif path == "/":
-            self.path = "/index.html"
-            super().do_GET()
-        else:
-            super().do_GET()
-
-    def handle_profile(self):
-        db = get_db()
-        row = db.execute("SELECT * FROM profile WHERE id=1").fetchone()
-        db.close()
-        if row:
-            json_response(self, dict(row))
-        else:
-            json_response(self, {"error": "no profile"}, 404)
-
-    def handle_day(self, date=None):
-        db = get_db()
-        if not date:
-            from datetime import datetime, timezone, timedelta
-            paris = timezone(timedelta(hours=1))
-            date = datetime.now(paris).strftime("%Y-%m-%d")
-
-        profile = db.execute("SELECT target_kcal, protein_ratio, carbs_ratio, fat_ratio FROM profile WHERE id=1").fetchone()
-        target = dict(profile) if profile else {"target_kcal": 1613}
-
-        meals = db.execute("""
-            SELECT m.id, m.meal_type, m.note, m.created_at FROM meals m
-            WHERE m.date = ? ORDER BY m.id
-        """, (date,)).fetchall()
-
-        result = {"date": date, "target": target, "meals": [], "totals": {"kcal": 0, "protein": 0, "carbs": 0, "fat": 0}}
-
-        for meal in meals:
-            items = db.execute("""
-                SELECT name, kcal, protein, carbs, fat, quantity FROM food_items
-                WHERE meal_id = ? ORDER BY id
-            """, (meal["id"],)).fetchall()
-            items_list = [dict(i) for i in items]
-            meal_kcal = sum(i["kcal"] for i in items_list)
-            meal_p = sum(i["protein"] or 0 for i in items_list)
-            meal_g = sum(i["carbs"] or 0 for i in items_list)
-            meal_l = sum(i["fat"] or 0 for i in items_list)
-
-            result["meals"].append({
-                "id": meal["id"],
-                "type": meal["meal_type"],
-                "note": meal["note"],
-                "items": items_list,
-                "totals": {"kcal": meal_kcal, "protein": meal_p, "carbs": meal_g, "fat": meal_l}
-            })
-            result["totals"]["kcal"] += meal_kcal
-            result["totals"]["protein"] += meal_p
-            result["totals"]["carbs"] += meal_g
-            result["totals"]["fat"] += meal_l
-
-        result["remaining"] = target["target_kcal"] - result["totals"]["kcal"]
-        db.close()
-        json_response(self, result)
-
-    def handle_history(self, days=30):
-        db = get_db()
-        rows = db.execute("""
-            SELECT d.*, w.weight_kg FROM daily_totals d
-            LEFT JOIN weight_log w ON w.date = d.date
-            ORDER BY d.date DESC LIMIT ?
-        """, (days,)).fetchall()
-        profile = db.execute("SELECT target_kcal FROM profile WHERE id=1").fetchone()
-        target = profile["target_kcal"] if profile else 1613
-        db.close()
-        json_response(self, {
-            "target": target,
-            "days": [dict(r) for r in rows]
-        })
-
-    def handle_weight_history(self):
-        db = get_db()
-        rows = db.execute("SELECT date, weight_kg FROM weight_log ORDER BY date DESC LIMIT 90").fetchall()
-        db.close()
-        json_response(self, [dict(r) for r in rows])
-
-    def log_message(self, format, *args):
-        pass  # silent
-
-if __name__ == "__main__":
-    server = HTTPServer(("0.0.0.0", 8888), Handler)
-    print("Calories server running on http://0.0.0.0:8888")
-    server.serve_forever()
+if __name__ == '__main__':
+    init_db()
+    print('Calories server running on http://0.0.0.0:8888')
+    ThreadingHTTPServer(('0.0.0.0',8888), Handler).serve_forever()
